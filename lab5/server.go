@@ -10,12 +10,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const connectTimeout = 10 * time.Second
+const (
+	connectTimeout       = 10 * time.Second
+	acceptBackoffTimeout = 200 * time.Millisecond
+	maxAcceptPerTick     = 64
+	maxDNSPacketsPerTick = 64
+)
+type pollEntry struct {
+	sess       *Session
+	isUpstream bool
+}
 type ProxyServer struct {
 	listenFD int
 	dns *DNSResolver
 	sessions map[int]*Session //активные сессии
+	nextSessionID uint64
 	epoch uint64
+	acceptPausedTil time.Time
 }
 
 //поднимает неблокирующий слушающий сокет и DNS-резолвер
@@ -53,12 +64,21 @@ func newProxyServer(port int, customDNSIP net.IP, customDNSPort int) (*ProxyServ
 //9 требование
 func (s *ProxyServer) Run() {
 	var pfds []unix.PollFd
+	var entries []pollEntry
 	for {
 		s.epoch++
+		now := time.Now()
 		pfds = pfds[:0]
-		pfds = append(pfds, unix.PollFd{Fd: int32(s.listenFD), Events: unix.POLLIN}) //подпис на новые подключ
-		pfds = append(pfds, unix.PollFd{Fd: int32(s.dns.fd), Events: unix.POLLIN}) //10 требование, на ответы от днс
+		entries = entries[:0]
 		hasActiveTimers := len(s.dns.pending) > 0
+		if now.Before(s.acceptPausedTil) {
+			hasActiveTimers = true
+		} else {
+			pfds = append(pfds, unix.PollFd{Fd: int32(s.listenFD), Events: unix.POLLIN}) //подпис на новые подключ
+			entries = append(entries, pollEntry{})
+		}
+		pfds = append(pfds, unix.PollFd{Fd: int32(s.dns.fd), Events: unix.POLLIN}) //10 требование, на ответы от днс
+		entries = append(entries, pollEntry{})
 
 		//добавляем сокеты только если реально есть что читать или писать, 7 требование
 		for _, sess := range s.sessions {
@@ -71,7 +91,7 @@ func (s *ProxyServer) Run() {
 			}
 			var cEvents int16
 			switch sess.state {
-			case StateGreetingRead, StateRequestRead:
+			case StateGreetingRead, StateRequestRead, StateDNSResolving, StateUpstreamConnecting:
 				if !sess.clientEOF && sess.c2u.Avail() > 0 {
 					cEvents |= unix.POLLIN 
 				}
@@ -89,6 +109,7 @@ func (s *ProxyServer) Run() {
 			}
 			if cEvents != 0 { //если клиенту действительно нужно писать или читать
 				pfds = append(pfds, unix.PollFd{Fd: int32(sess.clientFD), Events: cEvents}) //добавляем фд в poll
+				entries = append(entries, pollEntry{sess: sess, isUpstream: false})
 			}
 			if sess.upstreamFD != -1 {
 				var uEvents int16
@@ -105,6 +126,7 @@ func (s *ProxyServer) Run() {
 				}
 				if uEvents != 0 {
 					pfds = append(pfds, unix.PollFd{Fd: int32(sess.upstreamFD), Events: uEvents})
+					entries = append(entries, pollEntry{sess: sess, isUpstream: true})
 				}
 			}
 		}
@@ -137,10 +159,15 @@ func (s *ProxyServer) Run() {
 				s.handleAccept() //принимаем новых клиентов 
 			} else if fd == s.dns.fd {
 				s.handleDNSRead() //10 требование читаем ответы от днс сервера
-			} else if sess, ok := s.sessions[fd]; ok {
-				if fd == sess.clientFD {
+			} else {
+				entry := entries[i]
+				sess := entry.sess
+				if sess == nil {
+					continue
+				}
+				if !entry.isUpstream && sess.clientFD == fd && s.sessions[fd] == sess {
 					s.handleClientEvent(sess, pfd.Revents)
-				} else if fd == sess.upstreamFD {
+				} else if entry.isUpstream && sess.upstreamFD == fd && s.sessions[fd] == sess {
 					s.handleUpstreamEvent(sess, pfd.Revents)
 				}
 			}
@@ -149,14 +176,16 @@ func (s *ProxyServer) Run() {
 }
 //принимает всех новых клиентов из очереди
 func (s *ProxyServer) handleAccept() {
-	for {
+	for accepted := 0; accepted < maxAcceptPerTick; accepted++ {
 		nfd, _, err := unix.Accept(s.listenFD)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
+				accepted--
 				continue
 			}
-			if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) {
-				fmt.Fprintf(os.Stderr, "Accept error: %v\n", err)
+			if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
+				s.acceptPausedTil = time.Now().Add(acceptBackoffTimeout)
+				return
 			}
 			return
 		}
@@ -164,7 +193,9 @@ func (s *ProxyServer) handleAccept() {
 			unix.Close(nfd)
 			continue
 		}
+		s.nextSessionID++
 		sess := &Session{ //новая сессия для подключившегося клиента
+			id: s.nextSessionID,
 			clientFD: nfd,
 			upstreamFD: -1,
 			state: StateGreetingRead,
@@ -175,14 +206,12 @@ func (s *ProxyServer) handleAccept() {
 
 //читает DNS-ответы с проверкой адреса отправителя и содержимого, 10 требование
 func (s *ProxyServer) handleDNSRead() {
-	for {
+	for processed := 0; processed < maxDNSPacketsPerTick; processed++ {
 		n, sa, err := unix.Recvfrom(s.dns.fd, s.dns.recvBuf[:], 0)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
+				processed--
 				continue
-			}
-			if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) {
-				fmt.Fprintf(os.Stderr, "DNS recv error: %v\n", err)
 			}
 			return
 		}
@@ -202,7 +231,7 @@ func (s *ProxyServer) handleDNSRead() {
 		}
 		ip, parseErr := parseDNSResponse(pkt, sess.dnsDomain) 
 		if parseErr != nil {
-			if parseErr.Error() == "not a DNS response (QR=0)" || parseErr.Error() == "question mismatch" {
+			if errors.Is(parseErr, errDNSNotResponse) || errors.Is(parseErr, errDNSQuestionMismatch) {
 				continue
 			}
 			delete(s.dns.pending, id)
@@ -227,7 +256,8 @@ func (s *ProxyServer) checkTimeouts() {
 	}
 	for _, sess := range timedOutDNS { //обраб все просроч днс сессии
 		if sess.dnsAttempts < dnsMaxAttempts { // < 3 попыток
-			if err := s.dns.sendAttempt(sess); err != nil {
+			err := s.dns.sendAttempt(sess) //отправляем снова
+			if err != nil && !errors.Is(err, errDNSSendWouldBlock) {
 				s.dns.Cancel(sess)
 				s.sendReplyAndClose(sess, repHostUnreach)
 			}
@@ -269,8 +299,6 @@ func (s *ProxyServer) handleClientEvent(sess *Session, revents int16) {
 				s.closeSession(sess)
 				return
 			}
-		} else if revents&(unix.POLLHUP|unix.POLLERR) != 0 {
-			sess.clientEOF = true
 		}
 	}
 	switch sess.state {
@@ -304,6 +332,11 @@ func (s *ProxyServer) handleClientEvent(sess *Session, revents int16) {
 			return
 		}
 		s.processRequest(sess)
+	case StateDNSResolving, StateUpstreamConnecting:
+		if sess.clientEOF {
+			s.closeSession(sess)
+			return
+		}
 	case StateReplyWrite: //проверка финального ответа SOCKS5
 		if revents&unix.POLLOUT != 0 && sess.u2c.Len() > 0 {
 			n, err := writeNonblock(sess.clientFD, sess.u2c.Bytes())
@@ -436,7 +469,10 @@ func (s *ProxyServer) processRequest(sess *Session) {
 		s.startUpstreamConnect(sess, ipv4)
 	} else { //если задано доменное имя 
 		sess.state = StateDNSResolving
-		if err := s.dns.Resolve(domain, sess); err != nil {
+		err := s.dns.Resolve(domain, sess)
+		if errors.Is(err, errDNSSendWouldBlock) {
+			sess.dnsSentAt = time.Time{}
+		} else if err != nil {
 			s.sendReplyAndClose(sess, repGeneralFail)
 		}
 	}
@@ -516,8 +552,6 @@ func (s *ProxyServer) handleUpstreamEvent(sess *Session, revents int16) {
 				s.closeSession(sess)
 				return
 			}
-		} else if revents&(unix.POLLHUP|unix.POLLERR) != 0 {
-			sess.upstreamEOF = true
 		}
 	}
 	if revents&unix.POLLOUT != 0 && sess.c2u.Len() > 0 { //6 требование если сервер готов принимать и есть данные
@@ -535,11 +569,17 @@ func (s *ProxyServer) handleUpstreamEvent(sess *Session, revents int16) {
 //мягкий half-close: закрываем запись когда буфер опустел, 6 требование
 func (s *ProxyServer) checkHalfCloseAndFinish(sess *Session) {
 	if sess.clientEOF && sess.c2u.Len() == 0 && sess.upstreamFD != -1 && !sess.upstreamShutWR { //клиент все дослал и закрылся 
-		_ = unix.Shutdown(sess.upstreamFD, unix.SHUT_WR) //отправ фин целевому серверу но продолжает читать ответ
+		if err := unix.Shutdown(sess.upstreamFD, unix.SHUT_WR); err != nil && !errors.Is(err, unix.ENOTCONN) { //отправ фин целевому серверу но продолжает читать ответ
+			s.closeSession(sess)
+			return
+		}
 		sess.upstreamShutWR = true
 	}
 	if sess.upstreamEOF && sess.u2c.Len() == 0 && sess.clientFD != -1 && !sess.clientShutWR { //сервер все дослал и закрылся
-		_ = unix.Shutdown(sess.clientFD, unix.SHUT_WR)
+		if err := unix.Shutdown(sess.clientFD, unix.SHUT_WR); err != nil && !errors.Is(err, unix.ENOTCONN) {
+			s.closeSession(sess)
+			return
+		}
 		sess.clientShutWR = true
 	}
 	if sess.clientEOF && sess.upstreamEOF && sess.c2u.Len() == 0 && sess.u2c.Len() == 0 { //оба закрылись
@@ -549,7 +589,19 @@ func (s *ProxyServer) checkHalfCloseAndFinish(sess *Session) {
 
 //собирает ответ успеха, 1 требование
 func (s *ProxyServer) queueSuccessReply(sess *Session) {
-	reply := []byte{socksVersion5, repSucceeded, 0x00, atypIPv4, 0, 0, 0, 0, 0, 0}
+	var bndIP [4]byte
+	var bndPort uint16
+	if sa, err := unix.Getsockname(sess.upstreamFD); err == nil {
+		if sa4, ok := sa.(*unix.SockaddrInet4); ok {
+			bndIP = sa4.Addr
+			bndPort = uint16(sa4.Port)
+		}
+	}
+	reply := []byte{
+		socksVersion5, repSucceeded, 0x00, atypIPv4,
+		bndIP[0], bndIP[1], bndIP[2], bndIP[3],
+		byte(bndPort >> 8), byte(bndPort),
+	}
 	sess.u2c.Write(reply)
 	sess.state = StateReplyWrite
 }
@@ -581,7 +633,10 @@ func mapConnectError(err error) byte {
 	if errors.Is(err, unix.ECONNREFUSED) {
 		return repConnRefused
 	}
-	if errors.Is(err, unix.ENETUNREACH) || errors.Is(err, unix.EHOSTUNREACH) || errors.Is(err, unix.ETIMEDOUT) {
+	if errors.Is(err, unix.ENETUNREACH) {
+		return repNetUnreach
+	}
+	if errors.Is(err, unix.EHOSTUNREACH) || errors.Is(err, unix.ETIMEDOUT) {
 		return repHostUnreach
 	}
 	return repGeneralFail

@@ -21,6 +21,11 @@ const (
 	dnsTypeCNAME = 5
 	dnsClassIN = 1
 )
+var (
+	errDNSNotResponse      = errors.New("not a DNS response (QR=0)")
+	errDNSQuestionMismatch = errors.New("question mismatch")
+	errDNSSendWouldBlock   = errors.New("dns socket would block")
+)
 
 type DNSResolver struct {
 	fd int
@@ -29,6 +34,14 @@ type DNSResolver struct {
 	serverSA *unix.SockaddrInet4
 	pending map[uint16]*Session
 	recvBuf [2048]byte
+}
+type dnsARecord struct {
+	owner string
+	ip    [4]byte
+}
+type dnsCNAMERecord struct {
+	owner  string
+	target string
 }
 
 //создаем один неблокирующий юдп-сокет для всех днс-запросов, 2 и 10 требование
@@ -40,11 +53,11 @@ func newDNSResolver(customIP net.IP, customPort int) (*DNSResolver, error) {
 		ip4 = customIP.To4()
 		port = customPort
 	} else {
-		dnsIP := getSystemDNS()
-		ip4 = dnsIP.To4()
-		if ip4 == nil {
-			ip4 = net.IPv4(8, 8, 8, 8).To4()
+		dnsIP, err := getSystemDNS()
+		if err != nil {
+			return nil, err
 		}
+		ip4 = dnsIP.To4()
 	}
 
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_UDP) //неблок днс сокет
@@ -69,10 +82,10 @@ func newDNSResolver(customIP net.IP, customPort int) (*DNSResolver, error) {
 }
 
 //берем адрес резолвера из /etc/resolv.conf 
-func getSystemDNS() net.IP {
+func getSystemDNS() (net.IP, error) {
 	f, err := os.Open("/etc/resolv.conf")
 	if err != nil {
-		return net.IPv4(8, 8, 8, 8)
+		return nil, fmt.Errorf("open /etc/resolv.conf: %w", err)
 	}
 	defer f.Close()
 
@@ -87,11 +100,14 @@ func getSystemDNS() net.IP {
 		if len(fields) >= 2 && fields[0] == "nameserver" {
 			ip := net.ParseIP(fields[1])
 			if ip != nil && ip.To4() != nil {
-				return ip.To4()
+				return ip.To4(), nil
 			}
 		}
 	}
-	return net.IPv4(8, 8, 8, 8)
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read /etc/resolv.conf: %w", err)
+	}
+	return nil, errors.New("no valid IPv4 nameserver found in /etc/resolv.conf")
 }
 
 //отправляем днс A-запрос и запоминаем сессию, 10 требование
@@ -129,7 +145,7 @@ func (r *DNSResolver) sendAttempt(sess *Session) error {
 			continue
 		}
 		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
-			break
+			return errDNSSendWouldBlock
 		}
 		return err
 	}
@@ -214,14 +230,10 @@ func parseDNSResponse(pkt []byte, expectedDomain string) ([4]byte, error) {
 	}
 	flags := binary.BigEndian.Uint16(pkt[2:4])
 	if (flags & 0x8000) == 0 {       //проверяет бит QR, если 0 - запрос а не ответ
-		return ip, errors.New("not a DNS response (QR=0)")
+		return ip, errDNSNotResponse
 	}
 	if ((flags >> 11) & 0x0F) != 0 { 
 		return ip, errors.New("unexpected DNS opcode")
-	}
-	rcode := flags & 0x000F
-	if rcode != 0 {
-		return ip, fmt.Errorf("dns error rcode: %d", rcode)
 	}
 	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
 	anCount := int(binary.BigEndian.Uint16(pkt[6:8]))
@@ -241,13 +253,16 @@ func parseDNSResponse(pkt []byte, expectedDomain string) ([4]byte, error) {
 	expectedNorm := normalizeDomain(expectedDomain)
 	//проверяем что норм
 	if normalizeDomain(qName) != expectedNorm || qType != dnsTypeA || qClass != dnsClassIN {
-		return ip, errors.New("question mismatch")
+		return ip, errDNSQuestionMismatch
+	}
+	rcode := flags & 0x000F
+	if rcode != 0 {
+		return ip, fmt.Errorf("dns error rcode: %d", rcode)
 	}
 	
 	//разбираем секцию ответов
-	allowedNames := map[string]bool{
-		expectedNorm: true,
-	}
+	var cnames []dnsCNAMERecord
+	var aRecords []dnsARecord
 	for i := 0; i < anCount; i++ {
 		rrName, rrNext, err := decodeDNSName(pkt, offset)
 		if err != nil || rrNext+10 > len(pkt) {
@@ -261,27 +276,48 @@ func parseDNSResponse(pkt []byte, expectedDomain string) ([4]byte, error) {
 		if rdataOffset+rdlength > len(pkt) {
 			return ip, errors.New("truncated rdata")
 		}
-		ownerNorm := normalizeDomain(rrName)
-		if rrClass == dnsClassIN && allowedNames[ownerNorm] {
+		ownerNorm := normalizeDomain(rrName) //декодирует имя владельца текущ записи из секции ответов
+		if rrClass == dnsClassIN && ownerNorm != "" {
 			switch rrType {
-			case dnsTypeCNAME:
+			case dnsTypeCNAME: //если встретился CNAME декодирует его цепь и добавляет 
 				cnameTarget, cnameEnd, err := decodeDNSName(pkt, rdataOffset)
 				if err != nil || cnameEnd != rdataOffset+rdlength {
 					return ip, errors.New("malformed CNAME rdata")
 				}
 				targetNorm := normalizeDomain(cnameTarget)
 				if targetNorm != "" {
-					allowedNames[targetNorm] = true
+					cnames = append(cnames, dnsCNAMERecord{owner: ownerNorm, target: targetNorm})
 				}
 			case dnsTypeA:
 				if rdlength != 4 {
 					return ip, errors.New("invalid A record length")
 				}
-				copy(ip[:], pkt[rdataOffset:rdataOffset+4])
-				return ip, nil
+				var recIP [4]byte
+				copy(recIP[:], pkt[rdataOffset:rdataOffset+4])
+				aRecords = append(aRecords, dnsARecord{owner: ownerNorm, ip: recIP})
 			}
 		}
 		offset = rdataOffset + rdlength
+	}
+	allowedNames := map[string]bool{  //список разрешенных имен
+		expectedNorm: true,
+	}
+	for {
+		added := false
+		for _, cn := range cnames {
+			if allowedNames[cn.owner] && !allowedNames[cn.target] { //текущая запись принадлежит либо самому запрошенному домену, либо одному из доменов, встреченных ранее в цепочке CNAME
+				allowedNames[cn.target] = true
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	for _, rec := range aRecords {
+		if allowedNames[rec.owner] {
+			return rec.ip, nil
+		}
 	}
 	if (flags & 0x0200) != 0 {
 		return ip, errors.New("truncated DNS response (TC=1)")

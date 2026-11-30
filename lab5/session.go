@@ -11,6 +11,7 @@ const (
 	atypIPv6 = 0x04 
 	repSucceeded = 0x00 
 	repGeneralFail = 0x01
+	repNetUnreach = 0x03
 	repHostUnreach = 0x04 
 	repConnRefused = 0x05
 	repCmdNotSupp = 0x07 
@@ -30,6 +31,7 @@ const (
 )
 
 type Session struct {
+	id uint64
 	clientFD int
 	upstreamFD int
 	state SessionState

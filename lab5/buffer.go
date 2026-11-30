@@ -14,13 +14,13 @@ func (b *Buffer) Len() int {
 
 //сколько места осталось для записи
 func (b *Buffer) Avail() int {
-	return len(b.data) - b.w
+	return len(b.data) - b.Len()
 }
 
 func (b *Buffer) Write(p []byte) int {
 	if b.r == b.w {
 		b.r, b.w = 0, 0
-	} else if b.r > 0 && b.Avail() < len(p) {
+	} else if b.r > 0 && len(b.data)-b.w < len(p) {
 		copy(b.data[:], b.data[b.r:b.w])
 		b.w -= b.r
 		b.r = 0
