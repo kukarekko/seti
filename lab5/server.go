@@ -77,7 +77,11 @@ func (s *ProxyServer) Run() {
 			pfds = append(pfds, unix.PollFd{Fd: int32(s.listenFD), Events: unix.POLLIN}) //подпис на новые подключ
 			entries = append(entries, pollEntry{})
 		}
-		pfds = append(pfds, unix.PollFd{Fd: int32(s.dns.fd), Events: unix.POLLIN}) //10 требование, на ответы от днс
+		dnsEvents := int16(unix.POLLIN)
+		if len(s.dns.unsent) > 0 {
+			dnsEvents |= unix.POLLOUT
+		}
+		pfds = append(pfds, unix.PollFd{Fd: int32(s.dns.fd), Events: dnsEvents}) //10 требование, на ответы от днс
 		entries = append(entries, pollEntry{})
 
 		//добавляем сокеты только если реально есть что читать или писать, 7 требование
@@ -158,7 +162,15 @@ func (s *ProxyServer) Run() {
 			if fd == s.listenFD {
 				s.handleAccept() //принимаем новых клиентов 
 			} else if fd == s.dns.fd {
-				s.handleDNSRead() //10 требование читаем ответы от днс сервера
+				if pfd.Revents&unix.POLLOUT != 0 {
+					failed, _ := s.dns.flushUnsent()
+					for _, sess := range failed {
+						s.sendReplyAndClose(sess, repGeneralFail)
+					}
+				}
+				if pfd.Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+					s.handleDNSRead() //10 требование читаем ответы от днс сервера
+				}
 			} else {
 				entry := entries[i]
 				sess := entry.sess
@@ -226,12 +238,12 @@ func (s *ProxyServer) handleDNSRead() {
 			continue
 		}
 		sess, exists := s.dns.pending[id] //ищем сессию которая ждет ответ с этим id
-		if !exists {
+		if !exists || sess.dnsNeedSend {
 			continue
 		}
 		ip, parseErr := parseDNSResponse(pkt, sess.dnsDomain) 
 		if parseErr != nil {
-			if errors.Is(parseErr, errDNSNotResponse) || errors.Is(parseErr, errDNSQuestionMismatch) {
+			if errors.Is(parseErr, errDNSIgnorePacket) { //битый или чужой пакет пропускаем, ждем норм ответ
 				continue
 			}
 			delete(s.dns.pending, id)
@@ -250,6 +262,9 @@ func (s *ProxyServer) checkTimeouts() {
 	now := time.Now() //текущее время
 	var timedOutDNS []*Session //список сессий с просроченным днс запросом 
 	for _, sess := range s.dns.pending { //обход все ожид днс запросы
+		if sess.dnsNeedSend {
+			continue
+		}
 		if now.Sub(sess.dnsSentAt) > dnsQueryTimeout {
 			timedOutDNS = append(timedOutDNS, sess)
 		}
@@ -299,6 +314,9 @@ func (s *ProxyServer) handleClientEvent(sess *Session, revents int16) {
 				s.closeSession(sess)
 				return
 			}
+		} else if revents&unix.POLLERR != 0 {
+			s.closeSession(sess)
+			return
 		}
 	}
 	switch sess.state {
@@ -333,7 +351,7 @@ func (s *ProxyServer) handleClientEvent(sess *Session, revents int16) {
 		}
 		s.processRequest(sess)
 	case StateDNSResolving, StateUpstreamConnecting:
-		if sess.clientEOF {
+		if revents&unix.POLLERR != 0 {
 			s.closeSession(sess)
 			return
 		}
@@ -470,9 +488,7 @@ func (s *ProxyServer) processRequest(sess *Session) {
 	} else { //если задано доменное имя 
 		sess.state = StateDNSResolving
 		err := s.dns.Resolve(domain, sess)
-		if errors.Is(err, errDNSSendWouldBlock) {
-			sess.dnsSentAt = time.Time{}
-		} else if err != nil {
+		if err != nil && !errors.Is(err, errDNSSendWouldBlock) {
 			s.sendReplyAndClose(sess, repGeneralFail)
 		}
 	}
@@ -552,6 +568,9 @@ func (s *ProxyServer) handleUpstreamEvent(sess *Session, revents int16) {
 				s.closeSession(sess)
 				return
 			}
+		} else if revents&unix.POLLERR != 0 {
+			s.closeSession(sess)
+			return
 		}
 	}
 	if revents&unix.POLLOUT != 0 && sess.c2u.Len() > 0 { //6 требование если сервер готов принимать и есть данные

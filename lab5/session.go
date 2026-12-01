@@ -46,6 +46,7 @@ type Session struct {
 	dnsDomain string //домен для повторов и сверки ответа (10 требование)
 	dnsAttempts int
 	dnsSentAt time.Time
+	dnsNeedSend bool
 	connectAt time.Time
 	lastEpoch uint64
 }
