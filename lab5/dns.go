@@ -148,6 +148,7 @@ func (r *DNSResolver) sendAttempt(sess *Session) error {
 		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
 			sess.dnsID = id
 			sess.dnsNeedSend = true
+			sess.dnsSentAt = time.Now()
 			r.pending[id] = sess
 			r.unsent = append(r.unsent, sess)
 			return errDNSSendWouldBlock
@@ -162,17 +163,19 @@ func (r *DNSResolver) sendAttempt(sess *Session) error {
 	return nil
 }
 
-func (r *DNSResolver) flushUnsent() ([]*Session, error) {
+//досылает отложенные днс-запросы, не больше лимита за тик
+func (r *DNSResolver) flushUnsent(limit int) ([]*Session, error) {
 	var failed []*Session
-	for len(r.unsent) > 0 {
+	sentCount := 0
+	for len(r.unsent) > 0 && sentCount < limit {
 		sess := r.unsent[0]
 		if !sess.dnsNeedSend || sess.dnsID == 0 {
-			r.unsent = r.unsent[1:]
+			r.popUnsentFront()
 			continue
 		}
 		pkt, err := buildDNSQuery(sess.dnsID, sess.dnsDomain)
 		if err != nil {
-			r.unsent = r.unsent[1:]
+			r.popUnsentFront()
 			delete(r.pending, sess.dnsID)
 			sess.dnsID = 0
 			sess.dnsNeedSend = false
@@ -192,7 +195,7 @@ func (r *DNSResolver) flushUnsent() ([]*Session, error) {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
 				return failed, nil
 			}
-			r.unsent = r.unsent[1:]
+			r.popUnsentFront()
 			delete(r.pending, sess.dnsID)
 			sess.dnsID = 0
 			sess.dnsNeedSend = false
@@ -200,20 +203,32 @@ func (r *DNSResolver) flushUnsent() ([]*Session, error) {
 			break
 		}
 		if sent {
-			r.unsent = r.unsent[1:]
+			r.popUnsentFront()
 			sess.dnsNeedSend = false
 			sess.dnsAttempts++
 			sess.dnsSentAt = time.Now()
+			sentCount++
 		}
 	}
 	return failed, nil
+}
+
+func (r *DNSResolver) popUnsentFront() {
+	if len(r.unsent) == 0 {
+		return
+	}
+	copy(r.unsent, r.unsent[1:])
+	r.unsent[len(r.unsent)-1] = nil
+	r.unsent = r.unsent[:len(r.unsent)-1]
 }
 
 func (r *DNSResolver) removeFromUnsent(sess *Session) {
 	sess.dnsNeedSend = false
 	for i := 0; i < len(r.unsent); i++ {
 		if r.unsent[i] == sess {
-			r.unsent = append(r.unsent[:i], r.unsent[i+1:]...)
+			copy(r.unsent[i:], r.unsent[i+1:])
+			r.unsent[len(r.unsent)-1] = nil
+			r.unsent = r.unsent[:len(r.unsent)-1]
 			return
 		}
 	}
@@ -378,6 +393,12 @@ func parseDNSResponse(pkt []byte, expectedDomain string) ([4]byte, error) {
 			return ip, errors.New("conflicting CNAME records")
 		}
 		cnameNext[cn.owner] = cn.target
+	}
+	//у владельца CNAME не должно быть A-записей по RFC
+	for _, rec := range aRecords {
+		if _, isAlias := cnameNext[rec.owner]; isAlias {
+			return ip, errors.New("conflicting CNAME and A records")
+		}
 	}
 	allowedNames := map[string]bool{  //список разрешенных имен
 		expectedNorm: true,
