@@ -3,18 +3,18 @@ package main
 import "math"
 
 var (
-	x5Food    bool
-	cheatID   int32
+	x5Food bool
+	cheatID int32
 	extraGrow map[int32]int
 )
 
 func addFoodBonus(g *game, playerID int32) {
-	if !x5Food || playerID != cheatID || g == nil {
+	if !x5Food || playerID != cheatID || g == nil { //условия срабатывания
 		return
 	}
 	pl := g.player(playerID)
 	if pl != nil {
-		bonus := int32(4) // +1 уже начислил tick(), итого +5
+		bonus := int32(4) //чит +4 (1 от tick())
 		if pl.GetScore() <= math.MaxInt32-bonus {
 			*pl.Score = pl.GetScore() + bonus
 		} else {

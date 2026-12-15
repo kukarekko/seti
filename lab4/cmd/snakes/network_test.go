@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/proto"
 	p "snakes-protocol/protocol"
+
+	"google.golang.org/protobuf/proto"
 )
 
 func loopbackUDP(t *testing.T) *net.UDPConn {
@@ -56,8 +57,7 @@ func TestLateSteerFromViewerIsAcknowledged(t *testing.T) {
 		t.Fatalf("want an ACK without a queued turn, got %v and %v", ack, g.turns)
 	}
 }
-
-func TestUnacknowledgedJoinDoesNotSearchForAnotherGame(t *testing.T) {
+func TestUnacknowledgedJoinSearchesForAnotherGame(t *testing.T) {
 	client := loopbackUDP(t)
 	now := time.Now()
 	n := &node{in: make(chan packet, 8), unicast: receive(client, make(chan packet, 8), false), now: now}
@@ -65,9 +65,9 @@ func TestUnacknowledgedJoinDoesNotSearchForAnotherGame(t *testing.T) {
 	first := gameKey{"test", netip.MustParseAddrPort("192.0.2.1:9193")}
 	sameName := gameKey{"test", netip.MustParseAddrPort("192.0.2.2:9193")}
 	n.join(first, "player", playing, nil)
-	n.catalog = map[gameKey]listing{sameName: {key: sameName, seen: now.Add(5 * time.Second)}}
-	n.timers(now.Add(5 * time.Second))
-	if n.joining != nil || n.key.name != "" || len(n.outgoing) != 0 || n.message != "Ведущий не подтвердил подключение за 5 секунд" {
-		t.Fatalf("want a terminal Join timeout, got key %v, message %q", n.key, n.message)
+	n.catalog = map[gameKey]listing{sameName: {key: sameName, info: &p.GameAnnouncement{}, seen: now.Add(silence)}}
+	n.timers(now.Add(silence))
+	if n.joining == nil || n.key != sameName || len(n.outgoing) != 1 {
+		t.Fatalf("want Join retried against replacement leader, got key %v, outgoing %d", n.key, len(n.outgoing))
 	}
 }
