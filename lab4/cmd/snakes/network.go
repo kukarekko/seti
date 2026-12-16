@@ -103,8 +103,8 @@ func multicastInterfaces() []multicastInterface {
 func openMulticast(interfaces []multicastInterface) (*net.UDPConn, error) {
 	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
 		var optionErr error
-		err := raw.Control(func(fd uintptr) { //аем переиспользование адреса\порта
-			optionErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1) //разреш
+		err := raw.Control(func(fd uintptr) { //разрешаем переиспользование адреса\порта
+			optionErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1) 
 		})
 		if err != nil {
 			return err
@@ -232,7 +232,7 @@ type node struct {
 	quit bool
 }
 
-//создаст новый сетевой узел и понимет юникаст и мультикаст сокеты
+//создаст новый сетевой узел и поднимет юникаст и мультикаст сокеты
 func newNode() (*node, error) {
 	n := &node{in: make(chan packet, 128), catalog: make(map[gameKey]listing), interfaces: multicastInterfaces(), now: time.Now()}
 	if err := n.socket(); err != nil { //открываем основной юникаст юдп-сокет на случ порту 
@@ -244,7 +244,7 @@ func newNode() (*node, error) {
 	return n, nil
 }
 
-// переоткрывает личный unicast UDP-сокет на новом случайном порту  при сбросе сессии
+// переоткрывает unicast UDP-сокет на новом случайном порту  при сбросе сессии
 func (n *node) socket() error {
 	conn, err := net.ListenUDP("udp4", nil)
 	if err != nil {
@@ -364,6 +364,7 @@ func (n *node) track(addr netip.AddrPort, m *p.GameMessage) bool {
 	return true
 }
 
+// пытается отправить отложенные важные пакеты, если в очереди ожидания Ack освободилось место
 func (n *node) flushDeferred() {
 	if len(n.deferred) == 0 {
 		return
@@ -426,7 +427,7 @@ func (n *node) discover(addr netip.AddrPort) {
 	n.wire(addr, m) //шлем без ожидания Ack 
 }
 
-//проверка, евляется ли узел мастером в тек игре
+//проверка, евляется ли узел МАСТЕРОМ в тек игре
 func (n *node) isMaster() bool { 
 	return n.g != nil && n.self != 0 && n.self == n.leader 
 }
@@ -681,6 +682,7 @@ func (n *node) input(x packet) {
 			return
 		}
 	}
+
 	// обработка запроса на вход в игру (JoinMsg)
 	if j := m.GetJoin(); j != nil {
 		if !n.isMaster() || n.leaving != nil || m.SenderId != nil || (m.ReceiverId != nil && m.GetReceiverId() != n.self) ||
@@ -1068,7 +1070,7 @@ func (n *node) localRole() p.NodeRole {
 	return n.g.player(n.self).GetRole()
 }
 
-// переключает обычного игрока на нового ведущего при падении старого мастера
+// переключает обычного игрока на нового МАСТЕРА при падении старого
 func (n *node) follow(pl *p.GamePlayer) {
 	old := n.key.addr //стар адрес упавшего мастера
 	n.leader = pl.GetId() //меняем ID лидера на заместителя
@@ -1098,7 +1100,7 @@ func (n *node) follow(pl *p.GamePlayer) {
 	}
 }
 
-//повышаем заместителя до нового мастера при падении или выходе старого мастера
+//повышаем заместителя до нового МАСТЕРА при падении или выходе старого 
 func (n *node) promote(order int32) {
 	g := n.g
 	previous := n.leader

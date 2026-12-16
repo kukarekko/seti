@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"net/netip"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -620,8 +621,12 @@ func (u *uiApp) drawGame(screen *ebiten.Image) {
 	}
 
 	colors := map[int32]color.RGBA{}
-	for i, pl := range g.players {
-		colors[pl.GetId()] = snakePalette[i%len(snakePalette)]
+	for _, pl := range g.players {
+		idx := int(pl.GetId()-1) % len(snakePalette)
+		if idx < 0 {
+			idx += len(snakePalette)
+		}
+		colors[pl.GetId()] = snakePalette[idx]
 	}
 
 	for _, s := range g.snakes {
@@ -668,7 +673,15 @@ func (u *uiApp) drawGame(screen *ebiten.Image) {
 	u.drawText(screen, "ИГРОКИ", side.x+16, sy, u.fontSm, colMuted)
 	sy += 22
 
-	for i, pl := range g.players {
+	players := append([]*p.GamePlayer(nil), g.players...)
+	sort.Slice(players, func(i, j int) bool {
+		if players[i].GetScore() != players[j].GetScore() {
+			return players[i].GetScore() > players[j].GetScore()
+		}
+		return players[i].GetId() < players[j].GetId()
+	})
+
+	for _, pl := range players {
 		card := rect{side.x + 12, sy, side.w - 24, 48}
 		bg := colCard
 		border := colBorder
@@ -678,7 +691,7 @@ func (u *uiApp) drawGame(screen *ebiten.Image) {
 		}
 		drawBox(screen, card, bg, border)
 
-		swatch := snakePalette[i%len(snakePalette)]
+		swatch := colors[pl.GetId()]
 		vector.DrawFilledRect(screen, card.x+10, card.y+12, 10, 24, swatch, false)
 
 		title := pl.GetName()

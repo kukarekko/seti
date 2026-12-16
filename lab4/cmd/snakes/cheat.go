@@ -8,8 +8,8 @@ var (
 	extraGrow map[int32]int
 )
 
-func addFoodBonus(g *game, playerID int32) {
-	if !x5Food || playerID != cheatID || g == nil { //условия срабатывания
+func addFoodBonus(g *game, playerID int32) { //змейка съедает еду
+	if !x5Food || playerID != cheatID || g == nil {
 		return
 	}
 	pl := g.player(playerID)

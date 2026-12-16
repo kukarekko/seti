@@ -314,6 +314,7 @@ func (g *game) tick() {
 		g.removeSnake(id)
 		if pl := g.player(id); pl != nil {
 			pl.Status = viewing.Enum()
+			pl.Score = proto.Int32(0)
 		}
 	}
 	g.refill() //докладываем еду 

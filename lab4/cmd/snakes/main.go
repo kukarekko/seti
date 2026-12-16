@@ -23,9 +23,11 @@ func run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	//
 	servers := make(chan netip.AddrPort, 1)
 	go func() {
 		for ctx.Err() == nil {
+			//3 сек на попытку узнать ip сервера курса
 			lookup, stop := context.WithTimeout(ctx, 3*time.Second)
 			addr, err := resolveServer(lookup)
 			stop()
@@ -33,6 +35,7 @@ func run() error {
 				servers <- addr
 				return
 			}
+			//если не получилось ждем 10 сек перед повтором 
 			timer := time.NewTimer(10 * time.Second)
 			select {
 			case <-ctx.Done():
