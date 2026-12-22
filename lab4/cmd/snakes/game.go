@@ -281,7 +281,7 @@ func (g *game) tick() {
 			extraGrow[s.id]--
 			grew = true
 		}
-		if grew && length < 100 { //если змейка выросла и не достигла лимита, старый хвост оставляем на месте
+		if grew && length < 32 { //если змейка выросла и не достигла лимита, старый хвост оставляем на месте
 			length++
 		}
 		s.body = append([]cell{head}, s.body[:length-1]...) //новая голова + старое тело
@@ -314,7 +314,6 @@ func (g *game) tick() {
 		g.removeSnake(id)
 		if pl := g.player(id); pl != nil {
 			pl.Status = viewing.Enum()
-			pl.Score = proto.Int32(0)
 		}
 	}
 	g.refill() //докладываем еду 
